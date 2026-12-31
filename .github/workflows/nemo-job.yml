@@ -1,0 +1,621 @@
+name: nemo-job
+
+          # Nemo's hands. One file, nothing else in the repo.
+          # Nemo asks for a job, this runner does the work, the result comes back as an artifact.
+on:
+  workflow_dispatch:
+    inputs:
+      job:
+        description: 'ocr | ffmpeg | command | whisper | rembg | paddle'
+        required: true
+        default: 'ocr'
+      input_path:
+        description: 'a file already in the repo (leave empty to build the test file here)'
+        required: false
+        default: ''
+      input_url:
+        description: 'URL to download as the input file'
+        required: false
+        default: ''
+      lang:
+        description: 'ocr: tesseract code (ara/eng). whisper: ar/en/empty'
+        required: false
+        default: 'ara'
+      command:
+        description: 'shell command, used only when job=command'
+        required: false
+        default: ''
+      ffmpeg_args:
+        description: 'ffmpeg arguments, used only when job=ffmpeg'
+        required: false
+        default: '-vf scale=320:180 -an'
+      model:
+        description: 'whisper model size: tiny, base, small, medium'
+        required: false
+        default: 'small'
+
+          # Read-only token. Nothing here can write to the repo, and no secret is referenced
+          # anywhere in this file - so even if this workflow were ever reachable from a pull
+          # request, a fork would get a read-only token and nothing to exfiltrate.
+permissions:
+  contents: read
+
+          # Two dispatches must not fight over the same workspace or artifact name.
+          # Queued, not cancelled: a job that is mid-run may be writing a result Nemo is waiting for.
+concurrency:
+  group: nemo-job
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      # Hard ceilings. Nothing in this job may exceed these.
+      MAX_INPUT_MB: '64'
+      MAX_FILE_MB: '512'
+      MAX_OUTPUT_MB: '512'
+      MAX_ARTIFACT_MB: '50'
+    steps:
+      - name: Guard - manual dispatch only, nothing writable
+        timeout-minutes: 1
+        run: |
+          set -e
+          echo "event: ${GITHUB_EVENT_NAME}   ref: ${GITHUB_REF}   actor: ${GITHUB_ACTOR}"
+          if [ "${GITHUB_EVENT_NAME}" != "workflow_dispatch" ]; then
+            echo "::error::this workflow is manual-dispatch only; refusing to run on ${GITHUB_EVENT_NAME}"
+            exit 30
+          fi
+
+      - name: Clock and what this runner already has
+        timeout-minutes: 3
+        run: |
+          set -x
+          START_UTC=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          START_EPOCH=$(date +%s)
+          echo "START_UTC=$START_UTC"
+          echo "START_EPOCH=$START_EPOCH"
+          echo "START_UTC=$START_UTC" >> "$GITHUB_ENV"
+          echo "START_EPOCH=$START_EPOCH" >> "$GITHUB_ENV"
+          ffmpeg -version 2>&1 | head -1
+          tesseract --version 2>&1 | head -1
+          tesseract --list-langs 2>&1 | tr '\n' ' '; echo
+          python3 --version
+          node --version
+          python3 -c "from PIL import Image, features; print('pillow', Image.__version__, 'raqm', features.check('raqm'))"
+          convert -version 2>&1 | head -1 || true
+          uname -srm
+
+      - name: Python 3.12 for whisper, rembg and paddle
+        if: inputs.job == 'whisper' || inputs.job == 'rembg' || inputs.job == 'paddle'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Check the Python we got
+        if: inputs.job == 'whisper' || inputs.job == 'rembg' || inputs.job == 'paddle'
+        timeout-minutes: 2
+        run: |
+          python3 -VV
+          python3 -c "import sys; v=sys.version_info[:2]; print('python', '%d.%d'%v); sys.exit(0 if (3,12)<=v<=(3,13) else 3)" || {
+            echo "::error title=wrong python::$(python3 -V 2>&1) is outside the range with paddlepaddle and rembg wheels"; exit 3; }
+
+      - name: Make sure the tools are here
+        timeout-minutes: 10
+        run: |
+          set -e
+          mkdir -p out
+          cat > out/lib.sh <<'LIB'
+          fail_dep() {
+            echo "::error title=dependency install failed::$1"
+            echo "--- last 20 lines ---"
+            tail -20 out/apt.log out/pip.log 2>/dev/null || true
+            echo "check: python3 -V has a wheel, the index is reachable, df -h / has space"
+            echo failed_dependency > out/verdict.txt
+            printf '{"status":"failed_dependency","message":"%s"}\n' "$1" > out/status.json
+            exit 1
+          }
+          piptry() { python3 -m pip install -q --no-input --disable-pip-version-check "$@" > out/pip.log 2>&1; }
+          pipq() { piptry "$@" || fail_dep "pip could not install: $*"; }
+          aptq() {
+            for i in 1 2; do
+              { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends "$@"; } > out/apt.log 2>&1 && { echo "installed: $*"; return 0; }
+              echo "apt attempt $i failed"; tail -5 out/apt.log || true; sleep 5
+            done
+            fail_dep "apt-get could not install: $*"
+          }
+          need_disk() { free_mb=$(df -Pm / | awk 'NR==2{print $4}'); [ "$free_mb" -ge "$1" ] || fail_dep "only ${free_mb} MB free on the runner, need at least $1 MB"; }
+          LIB
+          . out/lib.sh
+          need_disk 2048
+          missing=""
+          command -v ffmpeg >/dev/null 2>&1 || missing="$missing ffmpeg"
+          command -v convert >/dev/null 2>&1 || missing="$missing imagemagick"
+          command -v tesseract >/dev/null 2>&1 || missing="$missing tesseract-ocr"
+          command -v curl >/dev/null 2>&1 || missing="$missing curl"
+          tesseract --list-langs 2>/dev/null | grep -qx ara || missing="$missing tesseract-ocr-ara"
+          [ -f /usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf ] || missing="$missing fonts-noto-core"
+          if [ -n "$missing" ]; then aptq $missing; else echo "everything already on the runner"; fi
+          python3 -c "import PIL" >/dev/null 2>&1 || { piptry pillow || aptq python3-pil; }
+          echo "--- after ---"
+          ffmpeg -version 2>&1 | head -1
+          tesseract --list-langs 2>&1 | tr '\n' ' '; echo
+          python3 -c "from PIL import Image; print('pillow', Image.__version__)"
+          echo "cores: $(nproc)  mem: $(free -g | awk '/^Mem:/{print $2}')GB  disk: $(df -h / | awk 'NR==2{print $4}') free"
+          echo "image: ${ImageOS:-?} ${ImageVersion:-?}"
+
+
+      - name: Install whisper (faster-whisper, CPU)
+        if: inputs.job == 'whisper'
+        timeout-minutes: 15
+        run: |
+          set -e
+          . out/lib.sh
+          command -v espeak-ng >/dev/null 2>&1 || aptq espeak-ng
+          pipq faster-whisper
+          python3 -c "from importlib.metadata import version; print('faster-whisper', version('faster-whisper'), '| ctranslate2', version('ctranslate2'))"
+
+      - name: Install rembg (u2net, CPU)
+        if: inputs.job == 'rembg'
+        timeout-minutes: 15
+        run: |
+          set -e
+          . out/lib.sh
+          pipq rembg onnxruntime
+          python3 -c "from importlib.metadata import version; print('rembg', version('rembg'), '| onnxruntime', version('onnxruntime'))"
+
+      - name: Install paddle (PaddleOCR, CPU)
+        if: inputs.job == 'paddle'
+        timeout-minutes: 20
+        run: |
+          set -e
+          . out/lib.sh
+          need_disk 4096
+          pipq paddlepaddle paddleocr
+          python3 -c "from importlib.metadata import version; print('paddlepaddle', version('paddlepaddle'), '| paddleocr', version('paddleocr'))"
+          df -h / | tail -1
+
+      - name: Build the invented test material here
+        timeout-minutes: 5
+        env:
+          JOB: ${{ inputs.job }}
+        run: |
+          set -e
+          python3 - <<'PY' 2>&1 | tee out/make_page.txt
+          import glob, os
+          from PIL import Image, ImageDraw, ImageFont, features
+          lines = [("تقرير مختبر الدم", 46, True),
+                   ("اسم المريض: أحمد تجريبي", 34, False),
+                   ("الهيموغلوبين 12.4 غم دسل", 34, False),
+                   ("كريات الدم البيضاء 8,500", 34, False),
+                   ("الصفائح الدموية 220,000", 34, False),
+                   ("السكر الصائم 96 ملغم دسل", 34, False),
+                   ("التاريخ: 15 مارس 2026", 34, False)]
+          reg = "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf"
+          bold = "/usr/share/fonts/truetype/noto/NotoSansArabic-Bold.ttf"
+          if not os.path.exists(reg):
+              cand = sorted(glob.glob('/usr/share/fonts/**/*rabic*.ttf', recursive=True) +
+                            glob.glob('/usr/share/fonts/**/*Naskh*.ttf', recursive=True))
+              if not cand:
+                  raise SystemExit("no Arabic font on this runner")
+              reg = bold = cand[0]
+          if not os.path.exists(bold):
+              bold = reg
+          shaped = features.check('raqm')
+          print("font:", reg, "| shaped (raqm):", shaped)
+          img = Image.new("RGB", (1240, 600), "white")
+          d = ImageDraw.Draw(img)
+          y = 40
+          for text, size, is_bold in lines:
+              f = ImageFont.truetype(bold if is_bold else reg, size)
+              kw = dict(direction="rtl", language="ar", anchor="ra") if shaped else {}
+              x = 1240 - 50 if shaped else 50
+              d.text((x, y), text, font=f, fill=(20, 20, 20), **kw)
+              y += int(size * 1.9)
+          img.save("out/test_page.png")
+          print("wrote out/test_page.png", img.size)
+          PY
+          ffmpeg -hide_banner -y -f lavfi -i "testsrc2=size=640x360:rate=25:duration=3" \
+            -c:v libx264 -pix_fmt yuv420p out/test_clip.mp4 2>&1 | tail -3
+          if [ "${JOB}" = "whisper" ]; then
+            espeak-ng -v en -s 150 -w out/test_speech.wav \
+              "The patient hemoglobin is twelve point four grams per deciliter and the white cell count is eight thousand five hundred" \
+              || echo "WARNING: espeak-ng could not write the speech file"
+          fi
+          if [ "${JOB}" = "rembg" ]; then
+            python3 - <<'PY'
+          from PIL import Image, ImageDraw
+          img = Image.new("RGB", (640, 480), (238, 240, 245))
+          d = ImageDraw.Draw(img)
+          d.ellipse((160, 90, 480, 400), fill=(40, 90, 160))
+          d.rectangle((0, 430, 640, 480), fill=(120, 200, 120))
+          img.save("out/test_photo.png")
+          print("wrote out/test_photo.png", img.size)
+          PY
+          fi
+          ls -l out/
+
+      - name: Run the job
+        timeout-minutes: 20
+        env:
+          JOB: ${{ inputs.job }}
+          INPUT_PATH: ${{ inputs.input_path }}
+          INPUT_URL: ${{ inputs.input_url }}
+          LANG_CODE: ${{ inputs.lang }}
+          COMMAND: ${{ inputs.command }}
+          FFMPEG_ARGS: ${{ inputs.ffmpeg_args }}
+          MODEL_NAME: ${{ inputs.model }}
+        run: |
+          set -uo pipefail
+          : > out/output.txt
+          say() { echo "$@" | tee -a out/output.txt; }
+
+          # Verdict protocol. A job never ends silently: every ending writes out/verdict.txt and
+          # out/status.json, then this step still exits 0 so the artifact is always published.
+          # The last step turns the verdict into the run's red or green, with a real message.
+          # verdicts: ok | unusable_input | too_big | failed
+          verdict() {
+            v_status="$1"; shift
+            v_msg="$*"
+            say "VERDICT ${v_status}: ${v_msg}"
+            echo "$v_status" > out/verdict.txt
+            python3 -c 'import json,sys; print(json.dumps({"status": sys.argv[1], "message": sys.argv[2]}, ensure_ascii=False))' \
+              "$v_status" "$v_msg" > out/status.json 2>>out/output.txt || \
+              printf '{"status":"%s","message":"status.json could not be written"}\n' "$v_status" > out/status.json
+            echo "::error title=nemo-job ${v_status}::$v_msg"
+            exit 0
+          }
+
+          # Disk guard. The runner has about 14 GB and this job must not be able to fill it:
+          # refuse to start with too little free space, cap every single file the job writes so a
+          # runaway writer dies instead of filling the disk, then measure the result afterwards.
+          MAX_FILE="${MAX_FILE_MB:-512}"
+          MAX_OUT="${MAX_OUTPUT_MB:-512}"
+          free_mb=$(df -Pm / | awk 'NR==2{print $4}')
+          say "disk before: ${free_mb} MB free on /"
+          if [ "${free_mb}" -lt 2048 ]; then
+            verdict failed "only ${free_mb} MB free on the runner before starting; need at least 2048 MB"
+          fi
+          ulimit -f $(( MAX_FILE * 1024 )) 2>/dev/null || say "warning: could not set the file size limit"
+          say "per-file write cap: ${MAX_FILE} MB; out/ cap: ${MAX_OUT} MB"
+
+          echo "RUN_START_UTC=$(date -u +%Y-%m-%dT%H:%M:%SZ)" | tee -a out/output.txt
+
+          MAX_IN="${MAX_INPUT_MB:-64}"
+          MAX_IN_BYTES=$(( MAX_IN * 1024 * 1024 ))
+          WORK_TIMEOUT="${WORK_TIMEOUT_SEC:-300}"
+          case "${JOB:-}" in
+            whisper) BUDGET="${WORK_TIMEOUT_SEC:-900}" ;;
+            rembg)   BUDGET="${WORK_TIMEOUT_SEC:-600}" ;;
+            paddle)  BUDGET="${WORK_TIMEOUT_SEC:-900}" ;;
+            *)       BUDGET="${WORK_TIMEOUT_SEC:-300}" ;;
+          esac
+          say "budget for ${JOB:-}: ${BUDGET}s"
+
+          IN=""
+          if [ -n "${INPUT_URL:-}" ]; then
+            IN="out/input_download"
+            say "downloading ${INPUT_URL} (cap ${MAX_IN} MB, ${WORK_TIMEOUT}s)"
+            # --max-filesize stops a transfer the server declares as too big, --max-time stops a
+            # server that dribbles bytes, and the size check after catches one that declares nothing.
+            timeout "$WORK_TIMEOUT" curl -fsSL --proto '=https,http' \
+              --max-filesize "$MAX_IN_BYTES" --max-time "$WORK_TIMEOUT" \
+              --retry 2 --retry-delay 2 -o "$IN" "$INPUT_URL" >>out/output.txt 2>&1
+            dl_rc=$?
+            got=$(stat -c%s "$IN" 2>/dev/null || echo 0)
+            say "download rc=${dl_rc}, ${got} bytes on disk"
+            if [ "$dl_rc" -eq 63 ]; then
+              verdict unusable_input "input is bigger than the ${MAX_IN} MB cap, so the transfer was refused: ${INPUT_URL}"
+            fi
+            if [ "$dl_rc" -ne 0 ]; then
+              verdict unusable_input "download failed (curl exit ${dl_rc}) for ${INPUT_URL}"
+            fi
+            if [ "$got" -eq 0 ]; then
+              verdict unusable_input "input is empty after download: ${INPUT_URL}"
+            fi
+            if [ "$got" -gt "$MAX_IN_BYTES" ]; then
+              verdict unusable_input "input is ${got} bytes, over the ${MAX_IN} MB cap: ${INPUT_URL}"
+            fi
+          elif [ -n "${INPUT_PATH:-}" ] && [ -f "$INPUT_PATH" ]; then
+            IN="$INPUT_PATH"
+            got=$(stat -c%s "$IN")
+            if [ "$got" -eq 0 ]; then verdict unusable_input "input file is empty: ${INPUT_PATH}"; fi
+            if [ "$got" -gt "$MAX_IN_BYTES" ]; then verdict unusable_input "input file is ${got} bytes, over the ${MAX_IN} MB cap: ${INPUT_PATH}"; fi
+          elif [ -f out/test_page.png ]; then
+            case "${JOB}" in
+              ffmpeg)  IN="out/test_clip.mp4" ;;
+              whisper) IN="out/test_speech.wav" ;;
+              rembg)   IN="out/test_photo.png" ;;
+              *)       IN="out/test_page.png" ;;
+            esac
+            [ -f "$IN" ] || IN="out/test_page.png"
+            say "no input given: using the invented test file built here ($IN)"
+          else
+            verdict unusable_input "no input: input_url empty, input_path empty or missing, and no test file was built"
+          fi
+          say "input: $IN ($(stat -c%s "$IN") bytes)"
+
+          status=0
+          case "${JOB}" in
+            ocr)
+              timeout -k 10 "$BUDGET" tesseract "$IN" stdout -l "${LANG_CODE:-ara}" 2>>out/output.txt > out/result.txt
+              status=$?
+              if [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; then
+                verdict failed "tesseract hit the ${BUDGET}s limit on ${IN}"
+              fi
+              if [ "$status" -ne 0 ]; then
+                verdict unusable_input "tesseract could not process ${IN} with language '${LANG_CODE}' (exit ${status})"
+              fi
+              if [ ! -s out/result.txt ]; then
+                verdict unusable_input "tesseract read no text at all from ${IN} (wrong language '${LANG_CODE:-ara}', or not an image)"
+              fi
+              say "--- OCR text (first 200 KB; the full text is in the artifact) ---"
+              head -c 200000 out/result.txt | tee -a out/output.txt
+              ;;
+            ffmpeg)
+              if ! ffprobe -hide_banner -v error -show_entries format=format_name -of default=nw=1:nk=1 "$IN" >>out/output.txt 2>&1; then
+                verdict unusable_input "ffprobe cannot read ${IN} as media"
+              fi
+              # shellcheck disable=SC2086
+              timeout -k 10 "$BUDGET" ffmpeg -hide_banner -y -i "$IN" ${FFMPEG_ARGS} out/result.mp4 >>out/output.txt 2>&1
+              status=$?
+              if [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; then
+                verdict failed "ffmpeg hit the ${BUDGET}s limit on ${IN}"
+              fi
+              if [ ! -s out/result.mp4 ]; then
+                verdict unusable_input "ffmpeg produced no output for ${IN} with args '${FFMPEG_ARGS}'"
+              fi
+              say "ffmpeg ok: out/result.mp4 ($(stat -c%s out/result.mp4) bytes)"
+              ffprobe -hide_banner out/result.mp4 2>&1 | tail -4 | tee -a out/output.txt
+              ;;
+            command)
+              timeout -k 10 "$BUDGET" bash -c "${COMMAND:-echo nothing-to-do}" > out/result.txt 2>>out/output.txt
+              status=$?
+              if [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; then
+                verdict failed "the command hit the ${BUDGET}s limit"
+              fi
+              say "--- command output (first 200 KB) ---"
+              head -c 200000 out/result.txt | tee -a out/output.txt
+              ;;
+            whisper)
+              case "${LANG_CODE:-}" in
+                ara) WLANG="ar" ;;
+                eng) WLANG="en" ;;
+                '')  WLANG="" ;;
+                *)   WLANG="${LANG_CODE}" ;;
+              esac
+              timeout 120 ffmpeg -hide_banner -y -i "$IN" -vn -ac 1 -ar 16000 out/audio.wav >>out/output.txt 2>&1 || true
+              AUDIO="out/audio.wav"
+              if [ ! -s "$AUDIO" ]; then
+                if ffprobe -v error -select_streams a -show_entries stream=codec_type -of csv=p=0 "$IN" 2>/dev/null | grep -q audio; then
+                  AUDIO="$IN"
+                else
+                  verdict unusable_input "no audio stream in ${IN}: whisper needs audio or video, and this file has neither"
+                fi
+              fi
+              say "audio: $AUDIO | model: ${MODEL_NAME:-small} | language: ${WLANG:-auto}"
+              cat > out/whisper_run.py <<'PY'
+          import sys, time
+          model_name, lang, path = sys.argv[1] or "small", sys.argv[2], sys.argv[3]
+          t0 = time.time()
+          from faster_whisper import WhisperModel
+          model = WhisperModel(model_name, device="cpu", compute_type="int8")
+          load = time.time() - t0
+          t1 = time.time()
+          segments, info = model.transcribe(path, language=(lang or None), beam_size=1, vad_filter=True)
+          lines = ["[%6.2f -> %6.2f] %s" % (s.start, s.end, s.text.strip()) for s in segments]
+          took = time.time() - t1
+          print("model: %s | load %.1fs | transcribe %.1fs | audio %.2fs" % (model_name, load, took, info.duration))
+          print("language: %s (%.2f)" % (info.language, info.language_probability))
+          print("\n".join(lines) if lines else "(no speech recognised)")
+          PY
+              timeout -k 10 "$BUDGET" python3 out/whisper_run.py "${MODEL_NAME:-small}" "$WLANG" "$AUDIO" > out/result.txt 2>>out/output.txt
+              status=$?
+              if [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; then
+                verdict failed "whisper hit the ${BUDGET}s limit on ${AUDIO}"
+              fi
+              if [ "$status" -ne 0 ]; then
+                verdict failed "whisper exited ${status} - see out/output.txt"
+              fi
+              if [ ! -s out/result.txt ]; then
+                verdict unusable_input "whisper produced no transcript for ${AUDIO}"
+              fi
+              say "--- transcript ---"
+              head -c 200000 out/result.txt | tee -a out/output.txt
+              ;;
+            rembg)
+              cat > out/rembg_run.py <<'PY'
+          import sys, time
+          from PIL import Image
+          import numpy as np
+          from rembg import remove, new_session
+          path, out_path = sys.argv[1], sys.argv[2]
+          img = Image.open(path).convert("RGB")
+          t0 = time.time()
+          session = new_session("u2net")
+          t1 = time.time()
+          cut = remove(img, session=session)
+          t2 = time.time()
+          cut.save(out_path)
+          alpha = np.array(cut)[:, :, 3]
+          print("input: %s %dx%d" % (path, img.size[0], img.size[1]))
+          print("session %.1fs | cutout %.1fs" % (t1 - t0, t2 - t1))
+          print("alpha: opaque %.1f%% | clear %.1f%%" % (100 * (alpha > 200).mean(), 100 * (alpha < 10).mean()))
+          PY
+              timeout -k 10 "$BUDGET" python3 out/rembg_run.py "$IN" out/result.png > out/result.txt 2>>out/output.txt
+              status=$?
+              if [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; then
+                verdict failed "rembg hit the ${BUDGET}s limit on ${IN}"
+              fi
+              if [ "$status" -ne 0 ]; then
+                verdict failed "rembg exited ${status} - see out/output.txt"
+              fi
+              if [ ! -s out/result.png ]; then
+                verdict unusable_input "rembg produced no cutout for ${IN}"
+              fi
+              say "cutout: out/result.png ($(stat -c%s out/result.png) bytes)"
+              head -c 20000 out/result.txt | tee -a out/output.txt
+              ;;
+            paddle)
+              cat > out/paddle_run.py <<'PY'
+          import os, sys, time
+          path = sys.argv[1]
+          t0 = time.time()
+          from paddleocr import PaddleOCR
+          try:
+              import paddle
+              pv = paddle.__version__
+          except Exception:
+              pv = "?"
+
+          def make(extra):
+              kw = dict(lang="ar", use_doc_orientation_classify=False, use_doc_unwarping=False,
+                        use_textline_orientation=False,
+                        text_detection_model_name="PP-OCRv5_mobile_det",
+                        text_recognition_model_name="arabic_PP-OCRv5_mobile_rec")
+              kw.update(extra)
+              try:
+                  return PaddleOCR(**kw)
+              except TypeError:
+                  return PaddleOCR(lang="ar")
+
+          def texts_of(result):
+              out = []
+              for r in result:
+                  d = getattr(r, "json", r)
+                  if isinstance(d, dict) and "res" in d:
+                      d = d["res"]
+                  if isinstance(d, dict) and d.get("rec_texts"):
+                      out.extend([t for t in d["rec_texts"] if str(t).strip()])
+                  elif isinstance(r, list):
+                      for item in r:
+                          if len(item) >= 2 and isinstance(item[1], (list, tuple)):
+                              out.append(item[1][0])
+              return out
+
+          ocr = make({"enable_mkldnn": False})
+          t1 = time.time()
+          try:
+              result = ocr.predict(path)
+          except NotImplementedError:
+              os.environ["FLAGS_use_mkldnn"] = "0"
+              ocr = make({"enable_mkldnn": False})
+              result = ocr.predict(path)
+          except AttributeError:
+              result = ocr.ocr(path, cls=True)
+          t2 = time.time()
+          lines = texts_of(result)
+          print("paddlepaddle %s | init %.1fs | ocr %.1fs" % (pv, t1 - t0, t2 - t1))
+          print("lines: %d" % len(lines))
+          for line in lines:
+              print(line)
+          PY
+              timeout -k 10 "$BUDGET" python3 out/paddle_run.py "$IN" > out/result.txt 2>>out/output.txt
+              status=$?
+              if [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; then
+                verdict failed "paddle hit the ${BUDGET}s limit on ${IN}"
+              fi
+              if [ "$status" -ne 0 ]; then
+                verdict failed "paddle exited ${status} - see out/output.txt"
+              fi
+              if [ ! -s out/result.txt ]; then
+                verdict unusable_input "paddle read nothing from ${IN}"
+              fi
+              say "--- paddle text ---"
+              head -c 200000 out/result.txt | tee -a out/output.txt
+              ;;
+
+            *)
+              verdict unusable_input "unknown job '${JOB:-empty}' (use ocr, ffmpeg, command, whisper, rembg or paddle)"
+              ;;
+          esac
+
+          echo "RUN_END_UTC=$(date -u +%Y-%m-%dT%H:%M:%SZ)" | tee -a out/output.txt
+          echo "RUN_SECONDS=$(( $(date +%s) - ${START_EPOCH:-$(date +%s)} ))" | tee -a out/output.txt
+
+          out_mb=$(du -Pm out | awk '{print $1}')
+          all_mb=$(du -Psm . 2>/dev/null | awk '{print $1}')
+          say "out/ is ${out_mb} MB (cap ${MAX_OUT}), workspace ${all_mb} MB"
+          if [ "${out_mb}" -gt "$MAX_OUT" ]; then
+            verdict too_big "the result is ${out_mb} MB, over the ${MAX_OUT} MB cap; stopped before it could fill the disk"
+          fi
+          if [ "${all_mb}" -gt "$(( MAX_OUT * 2 ))" ]; then
+            verdict too_big "the job wrote ${all_mb} MB into the workspace, over the ${MAX_OUT} MB cap"
+          fi
+
+          if [ "$status" -eq 153 ]; then
+            verdict failed "a file write hit the ${MAX_FILE} MB per-file cap (disk guard): the job was stopped before it could fill the disk"
+          fi
+          echo "$status" > out/exit_code
+          if [ "$status" -ne 0 ]; then
+            verdict failed "${JOB} exited ${status} - see out/output.txt"
+          fi
+          verdict ok "${JOB} finished"
+
+      - name: Cap the artifact size
+        if: always()
+        timeout-minutes: 2
+        run: |
+          set -uo pipefail
+          # GitHub allows 500 MB per artifact, but the repo's storage allowance is small, so this
+          # job caps the artifact far lower. Drop the bulk test material first, then shrink the log,
+          # and only as a last resort record that the result itself was too big to keep.
+          MAX_ART="${MAX_ARTIFACT_MB:-50}"
+          mkdir -p out
+          [ -f out/verdict.txt ] || echo no_verdict > out/verdict.txt
+          echo "artifact before: $(du -Pm out | awk '{print $1}') MB (cap ${MAX_ART} MB)"
+          if [ "$(du -Pm out | awk '{print $1}')" -gt "$MAX_ART" ]; then
+            for f in out/test_page.png out/test_clip.mp4 out/make_page.txt out/input_download out/apt.log; do
+              if [ -e "$f" ]; then
+                echo "dropped from the artifact: $f ($(stat -c%s "$f") bytes)"
+                rm -rf "$f"
+              fi
+            done
+          fi
+          if [ "$(du -Pm out | awk '{print $1}')" -gt "$MAX_ART" ] && [ -f out/output.txt ]; then
+            keep=$(( MAX_ART * 1024 * 1024 / 2 ))
+            head -c "$keep" out/output.txt > out/output.head.txt
+            { echo "... log truncated to fit the ${MAX_ART} MB artifact cap ..."; } >> out/output.head.txt
+            mv out/output.head.txt out/output.txt
+            echo "output.txt truncated to $(( keep / 1024 / 1024 )) MB"
+          fi
+          if [ "$(du -Pm out | awk '{print $1}')" -gt "$MAX_ART" ] && [ -f out/result.mp4 ]; then
+            rm -f out/result.mp4
+            echo "too_big" > out/verdict.txt
+            printf '{"status":"too_big","message":"the media result was over the %s MB artifact cap and was not kept"}\n' "$MAX_ART" > out/status.json
+          fi
+          echo "artifact after: $(du -Pm out | awk '{print $1}') MB"
+          ls -l out | tail -20
+
+      - name: Publish the result
+        timeout-minutes: 5
+        if: always()
+        # Pinned by commit SHA, not by tag: a tag can be moved, a SHA cannot.
+        # ea165f8d65b6e75b540449e92b4886f43607fa02 = actions/upload-artifact v4.6.2
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: result
+          path: out/
+          if-no-files-found: error
+          compression-level: 6
+          retention-days: 7
+
+      - name: Report the verdict
+        if: always()
+        timeout-minutes: 2
+        run: |
+          set -uo pipefail
+          if [ ! -f out/verdict.txt ]; then
+            echo "::error title=nemo-job no verdict::the run stopped before any verdict was written - read the failed step above"
+            exit 1
+          fi
+          st=$(cat out/verdict.txt)
+          msg=$(python3 -c 'import json; print(json.load(open("out/status.json")).get("message",""))' 2>/dev/null || true)
+          [ -n "${msg:-}" ] || msg="(no message recorded)"
+          case "$st" in
+            ok)                echo "::notice title=nemo-job OK::$msg"; exit 0 ;;
+            unusable_input)    echo "::error title=nemo-job UNUSABLE INPUT::$msg"; exit 41 ;;
+            failed_dependency) echo "::error title=nemo-job DEPENDENCY FAILED::$msg"; exit 42 ;;
+            too_big)           echo "::error title=nemo-job TOO BIG::$msg"; exit 43 ;;
+            *)                 echo "::error title=nemo-job ${st}::$msg"; exit 1 ;;
+          esac
