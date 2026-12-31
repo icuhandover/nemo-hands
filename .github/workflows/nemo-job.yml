@@ -77,14 +77,18 @@ jobs:
           echo "START_EPOCH=$START_EPOCH"
           echo "START_UTC=$START_UTC" >> "$GITHUB_ENV"
           echo "START_EPOCH=$START_EPOCH" >> "$GITHUB_ENV"
-          ffmpeg -version 2>&1 | head -1
-          tesseract --version 2>&1 | head -1
-          tesseract --list-langs 2>&1 | tr '\n' ' '; echo
-          python3 --version
-          node --version
-          python3 -c "from PIL import Image, features; print('pillow', Image.__version__, 'raqm', features.check('raqm'))"
-          convert -version 2>&1 | head -1 || true
-          uname -srm
+          # This is a PROBE: it reports what the image has and never fails the job.
+          # Measured on ubuntu-latest on 2026-12-31: no ffmpeg, no tesseract, no ImageMagick,
+          # python 3.14.4. Everything missing is installed by the next step.
+          ( ffmpeg -version 2>&1 | head -1 ) || echo "ffmpeg: ABSENT"
+          ( tesseract --version 2>&1 | head -1 ) || echo "tesseract: ABSENT"
+          ( tesseract --list-langs 2>&1 | tr '\n' ' '; echo ) || echo "tesseract langs: ABSENT"
+          python3 --version || true
+          node --version || true
+          python3 -c "import importlib.util as u; print('pillow:', 'present' if u.find_spec('PIL') else 'ABSENT')" || true
+          ( convert -version 2>&1 | head -1 ) || echo "imagemagick: ABSENT"
+          uname -srm || true
+          echo "--- end of probe, continuing"
 
       - name: Python 3.12 for whisper, rembg and paddle
         if: inputs.job == 'whisper' || inputs.job == 'rembg' || inputs.job == 'paddle'
